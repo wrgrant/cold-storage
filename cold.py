@@ -21,9 +21,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -487,6 +489,205 @@ def status(cfg: Config) -> None:
             print(f"  ! {e}")
 
 
+# ---- stats ------------------------------------------------------------------
+# Read-only views of history.jsonl. Every line carries disk-free and offloaded totals, so a chart or a
+# weekly sum needs nothing else.
+
+def gb(n: float) -> str:
+    return f"{n / 2**30:.1f} GB"
+
+
+def load_history(path: Path):
+    """(lines in time order, how many unreadable lines were skipped). A line torn by a crash mid-write is skipped."""
+    try:
+        raw = Path(path).read_text().splitlines()
+    except FileNotFoundError:
+        return [], 0
+    lines, skipped = [], 0
+    for text in filter(str.strip, raw):
+        try:
+            line = json.loads(text)
+            float(line["at"]), int(line["disk_free_bytes"]), int(line["offloaded_bytes"])
+        except (ValueError, TypeError, KeyError):
+            skipped += 1
+            continue
+        lines.append(line)
+    return sorted(lines, key=lambda l: l["at"]), skipped
+
+
+def brought_back(prev: dict, line: dict) -> int:
+    """Bytes brought back between two lines: the drop in the offloaded total that moves don't explain."""
+    return max(0, prev["offloaded_bytes"] + line.get("moved_bytes", 0) - line["offloaded_bytes"])
+
+
+def summarize(lines: List[dict]) -> dict:
+    """The numbers `cold stats` prints, from history lines in time order (at least one)."""
+    def monday(t: float) -> date:
+        d = date.fromtimestamp(t)
+        return d - timedelta(days=d.weekday())
+
+    first, last = lines[0], lines[-1]
+    weeks = {}
+    week = monday(first["at"])
+    while week <= monday(last["at"]):  # quiet weeks show as zero rather than vanish
+        weeks[week] = [0, 0]
+        week += timedelta(days=7)
+    pulls: Dict[str, int] = {}
+    for prev, line in zip([None] + lines, lines):
+        totals = weeks[monday(line["at"])]
+        totals[0] += line.get("moved_bytes", 0)
+        totals[1] += brought_back(prev, line) if prev else 0
+        # Older versions brought units back during a sweep and listed them under "promoted".
+        for rel in ([line["unit"]] if line.get("event") == "pull" else []) + line.get("promoted", []):
+            pulls[rel] = pulls.get(rel, 0) + 1
+    return {
+        "first": first,
+        "last": last,
+        "peak": max(lines, key=lambda l: l["disk_free_bytes"]),
+        "weeks": [(w, m, b) for w, (m, b) in weeks.items()],
+        "pulled": sorted(pulls.items(), key=lambda kv: (-kv[1], kv[0])),
+    }
+
+
+def stats_report(lines: List[dict], skipped: int = 0, top: int = 5) -> str:
+    s = summarize(lines)
+    first, last, peak = s["first"], s["last"], s["peak"]
+    day = lambda line: time.strftime("%Y-%m-%d", time.localtime(line["at"]))
+    change = last["disk_free_bytes"] - first["disk_free_bytes"]
+    out = [f"From {len(lines)} history lines, {day(first)} to {day(last)}"
+           + (f" ({skipped} unreadable lines skipped)" if skipped else ""), "",
+           f"Disk free   {gb(first['disk_free_bytes'])} on {day(first)}, {gb(last['disk_free_bytes'])} now "
+           f"({'+' if change >= 0 else '-'}{gb(abs(change))}); peak {gb(peak['disk_free_bytes'])} on {day(peak)}",
+           f"Offloaded   {gb(last['offloaded_bytes'])} now, in {last['offloaded_units']} units", "",
+           f"{'Week of':<12}{'Moved':>10}{'Brought back':>15}"]
+    out += [f"{str(w):<12}{gb(m):>10}{gb(b):>15}" for w, m, b in s["weeks"]]
+    out += ["", "Most brought back" if s["pulled"] else "Nothing brought back yet"]
+    out += [f"  {n}x  ~/{rel}" for rel, n in s["pulled"][:top]]
+    if len(s["pulled"]) > top:
+        out.append(f"  and {len(s['pulled']) - top} more")
+    return "\n".join(out)
+
+
+# Colors from a palette checked for color-blind separation and contrast on each surface, light then dark.
+THEMES = {
+    False: {"surface": "#fcfcfb", "ink": "#0b0b0b", "ink2": "#52514e", "muted": "#898781", "grid": "#e1e0d9",
+            "axis": "#c3c2b7", "free": "#2a78d6", "off": "#eb6834"},
+    True: {"surface": "#1a1a19", "ink": "#f0efec", "ink2": "#c3c2b7", "muted": "#898781", "grid": "#2c2c2a",
+           "axis": "#383835", "free": "#3987e5", "off": "#d95926"},
+}
+
+
+def nice_step(top: float, ticks: int = 5) -> float:
+    """The smallest 1, 2, 2.5 or 5 times a power of ten that covers `top` in at most `ticks` steps."""
+    magnitude = 10 ** math.floor(math.log10(max(top, 1) / ticks))
+    return next(m * magnitude for m in (1, 2, 2.5, 5, 10, 20) if m * magnitude * ticks >= top)
+
+
+def chart_svg(lines: List[dict], dark: bool = False) -> str:
+    """A 1200x675 chart of disk free and bytes offloaded over time. It names no unit, so it holds no paths."""
+    c = THEMES[dark]
+    W, H, left, right, top, bottom = 1200, 675, 96, 1010, 190, 605
+    t0, t1 = lines[0]["at"], max(lines[-1]["at"], lines[0]["at"] + 1)
+    free = [l["disk_free_bytes"] / 2**30 for l in lines]
+    off = [l["offloaded_bytes"] / 2**30 for l in lines]
+    step = nice_step(max(free + off) * 1.08)
+    ymax = step * max(1, math.ceil(max(free + off) * 1.08 / step))  # at least one step, even when all is zero
+    x = lambda t: left + (t - t0) / (t1 - t0) * (right - left)
+    y = lambda v: bottom - v / ymax * (bottom - top)
+    whole = lambda v: f"{v:,.0f} GB" if v >= 10 else f"{v:.1f} GB"
+    esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;")
+    font = "-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif"
+
+    def text(px, py, s, size, fill, anchor="start", weight=400):
+        return (f'<text x="{px:.1f}" y="{py:.1f}" font-size="{size}" font-weight="{weight}" fill="{fill}" '
+                f'text-anchor="{anchor}">{esc(s)}</text>')
+
+    day = lambda t: time.strftime("%b %-d", time.localtime(t))
+    year = time.strftime("%Y", time.localtime(t1))
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W * 2}" height="{H * 2}" viewBox="0 0 {W} {H}" '
+           f'font-family="{font}">', f'<rect width="{W}" height="{H}" fill="{c["surface"]}"/>',
+           text(left, 72, f"Disk free: {whole(free[0])} to {whole(free[-1])}", 38, c["ink"], weight=600),
+           text(left, 110, f"Free space on the Mac, and data that cold moved to the NAS, {day(t0)} to {day(t1)} {year}",
+                22, c["ink2"])]
+    for i, (label, key) in enumerate((("Disk free", "free"), ("Offloaded to the NAS", "off"))):
+        lx = left + i * 190
+        out.append(f'<line x1="{lx}" y1="146" x2="{lx + 28}" y2="146" stroke="{c[key]}" stroke-width="4" '
+                   'stroke-linecap="round"/>')
+        out.append(text(lx + 38, 153, label, 20, c["ink2"]))
+    v = 0.0
+    while v <= ymax + 1e-9:  # hairline grid with the GB ticks beside it
+        stroke = c["axis"] if v == 0 else c["grid"]
+        out.append(f'<line x1="{left}" y1="{y(v):.1f}" x2="{right}" y2="{y(v):.1f}" stroke="{stroke}" stroke-width="1"/>')
+        out.append(text(left - 14, y(v) + 7, f"{v:,.0f}", 18, c["muted"], "end"))
+        v += step
+    # Day ticks at local midnight, every 1, 2 or 7 days so at most eight fit.
+    span_days = (t1 - t0) / 86400
+    every = next((d for d in (1, 2, 7, 14, 28) if span_days / d <= 8), 56)
+    tick = datetime.combine(date.fromtimestamp(t0), datetime.min.time()).timestamp()
+    ticks = []
+    while tick <= t1:
+        if tick >= t0:
+            ticks.append(tick)
+        tick = (datetime.fromtimestamp(tick) + timedelta(days=every)).timestamp()
+    for t in ticks or [t0]:
+        out.append(text(x(t), bottom + 32, day(t), 18, c["muted"], "middle"))
+    for key, values in (("off", off), ("free", free)):
+        points = " ".join(f"{x(l['at']):.1f},{y(v):.1f}" for l, v in zip(lines, values))
+        out.append(f'<polyline points="{points}" fill="none" stroke="{c[key]}" stroke-width="3" '
+                   'stroke-linejoin="round" stroke-linecap="round"/>')
+    # Selective labels: the title gives the start, so label the peak and where both series end.
+    dots = [(lines[0]["at"], free[0], "free"), (lines[-1]["at"], free[-1], "free"), (lines[-1]["at"], off[-1], "off")]
+    peak = max(range(len(free)), key=free.__getitem__)
+    if 0 < peak < len(free) - 1:
+        dots.append((lines[peak]["at"], free[peak], "free"))
+        out.append(text(x(lines[peak]["at"]) + 14, y(free[peak]) - 12, f"{whole(free[peak])} at the peak", 20,
+                        c["ink"], weight=600))
+    end_free, end_off = y(free[-1]), y(off[-1])
+    if abs(end_free - end_off) < 26:  # keep the two end labels apart, each on its own side of the gap
+        mid, sign = (end_free + end_off) / 2, 1 if end_free >= end_off else -1
+        end_free, end_off = mid + 13 * sign, mid - 13 * sign
+    out.append(text(right + 16, end_free + 7, f"{whole(free[-1])} free", 20, c["ink"], weight=600))
+    out.append(text(right + 16, end_off + 7, f"{whole(off[-1])} offloaded", 20, c["ink"], weight=600))
+    for t, v, key in dots:  # end-dots ringed in the surface color so they read where lines cross
+        out.append(f'<circle cx="{x(t):.1f}" cy="{y(v):.1f}" r="6" fill="{c[key]}" stroke="{c["surface"]}" '
+                   'stroke-width="2.5"/>')
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+def write_chart(svg: str, path: Path) -> None:
+    """Write `.svg` as is; for `.png`, convert with sips (ships with macOS) or rsvg-convert (librsvg)."""
+    path = Path(path)
+    if path.suffix.lower() == ".svg":
+        path.write_text(svg)
+        return
+    if path.suffix.lower() != ".png":
+        raise ColdError(f"{path}: the chart is written as .png or .svg")
+    tools = [["sips", "-s", "format", "png", "{svg}", "--out", "{png}"], ["rsvg-convert", "-o", "{png}", "{svg}"]]
+    tool = next((t for t in tools if shutil.which(t[0])), None)
+    if not tool:
+        raise ColdError("a .png chart needs sips (macOS) or rsvg-convert (librsvg); give a .svg path instead")
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "chart.svg"
+        src.write_text(svg)
+        r = subprocess.run([a.format(svg=src, png=path) for a in tool], capture_output=True, text=True)
+        if r.returncode or not path.is_file():
+            raise ColdError(f"{tool[0]} could not convert the chart: {(r.stderr or r.stdout).strip()[:300]}")
+
+
+def stats(cfg: Config, chart: Optional[Path] = None, dark: bool = False) -> str:
+    """The stats report; with `chart`, also write the chart there. Reads history.jsonl and never writes it."""
+    path = cfg.state_dir / "history.jsonl"
+    lines, skipped = load_history(path)
+    if chart is not None:
+        if len(lines) < 2:
+            raise ColdError(f"a chart needs at least two history lines; {path} has {len(lines)}")
+        write_chart(chart_svg(lines, dark), chart)
+    if not lines:
+        return f"cold: no history yet in {path}; every `cold sweep` and `cold pull` adds a line"
+    return stats_report(lines, skipped)
+
+
 def main(argv: List[str] = None) -> int:
     # --config works before or after the command: each parser sets it only when it is given.
     config = argparse.ArgumentParser(add_help=False)
@@ -502,6 +703,10 @@ def main(argv: List[str] = None) -> int:
         c.add_argument("--by", required=True, help="who: your name, or the job or agent asking")
         c.add_argument("--reason", required=True, help="what needs it local, in a few words")
     sub.add_parser("tick", parents=[config])
+    st = sub.add_parser("stats", parents=[config], help="space saved over time, from history.jsonl")
+    st.add_argument("--png", type=Path, metavar="FILE", help="also write a chart of disk free and GB offloaded "
+                    "(.png needs sips or rsvg-convert; .svg needs nothing)")
+    st.add_argument("--dark", action="store_true", help="draw the chart on a dark background")
     a = p.parse_args(argv)
     try:
         cfg = load_config(getattr(a, "config", CONFIG_PATH))
@@ -515,6 +720,10 @@ def main(argv: List[str] = None) -> int:
             print(f"{a.cmd}ned: ~/{pin(cfg, a.path, a.by, a.reason, a.cmd == 'pin')}")
         elif a.cmd == "tick":
             print(json.dumps(tick(cfg)))
+        elif a.cmd == "stats":
+            print(stats(cfg, a.png, a.dark))
+            if a.png:
+                print(f"chart: {a.png}")
     except ColdError as e:
         print(f"cold: {e}", file=sys.stderr)
         return 1

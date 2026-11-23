@@ -96,11 +96,19 @@ cold sweep             # run a sweep now
 cold pull <path> --by <who> --reason <why>   # bring a unit back (any path inside it works)
 cold pin <path> --by <who> --reason <why>    # never move this unit; `cold unpin` takes the same flags
 cold tick              # for a scheduler: start a sweep if one is due, and print JSON saying whether a person needs to know
+cold stats             # space saved over time, from history.jsonl
+cold stats --png FILE  # the same, plus a chart of disk free and GB offloaded (add --dark for a dark background)
 ```
 
 `--config <file>` works before or after the command. `--by` and `--reason` are required. `cold pull` on a unit that's already local does nothing and succeeds, so a script that needs local disk (say, a server that memory-maps a model) can call it unconditionally before it starts.
 
 To sweep on a schedule, run `cold tick` every 30 minutes from launchd or cron. It starts a background sweep once `sweep_every_hours` have passed, and its JSON has `"fire": true` and a `message` when a sweep had errors or the share isn't mounted while units are moved. Or run `cold sweep` once a day.
+
+### Stats
+
+`cold stats` reads `history.jsonl` and never writes it. It prints disk free at the first line and now (with the peak), how much is offloaded now, how much was moved and brought back in each week (Monday to Sunday), and the units brought back most often. "Brought back" is the drop in the offloaded total that the week's moves don't explain, so it needs nothing but the totals every line carries.
+
+`--png FILE` also draws disk free and GB offloaded over time, 2400 × 1350 pixels, sized for a post. The chart names no units, so it shows no paths. `cold` stays dependency-free: it writes the chart as SVG and converts it with `sips`, which ships with macOS, or with `rsvg-convert` (librsvg) where there is no `sips`. A `FILE` ending in `.svg` skips the conversion and works anywhere. A chart needs at least two history lines.
 
 ### When tick fires
 
