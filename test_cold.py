@@ -14,6 +14,8 @@ import shutil
 import tempfile
 import time
 import unittest
+from datetime import datetime
+from unittest import mock
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("cold", Path(__file__).with_name("cold.py"))
@@ -380,6 +382,132 @@ class ConfigTest(unittest.TestCase):
         self.assertTrue(err.getvalue().startswith("cold: "), err.getvalue())
         self.assertIn(str(self.path), err.getvalue())
 
+
+GB = 2**30
+
+
+def at(day, hour=12):
+    """A timestamp on a day in March 2031, in local time, so week boundaries hold in any time zone."""
+    return datetime(2031, 3, day, hour).timestamp()
+
+
+def line(when, event, free_gb, off_gb, units=0, **fields):
+    return {"at": when, "event": event, **fields, "offloaded_units": units, "offloaded_bytes": off_gb * GB,
+            "disk_free_bytes": free_gb * GB, "disk_total_bytes": 500 * GB}
+
+
+# Two busy weeks with a quiet week between (Mondays 2031-03-03, -10, -17). Invented units.
+FIXTURE = [
+    line(at(3, 9), "baseline", 10, 0, note="before any cleanup"),
+    line(at(3, 10), "sweep", 60, 50, units=2, moved=["dashcam/route-a", "models/owl-7b.gguf"], moved_bytes=50 * GB),
+    line(at(5), "pull", 40, 30, units=1, unit="models/owl-7b.gguf", by="tester", reason="benchmark", bytes=20 * GB),
+    # An older sweep that brought units back by itself listed them under "promoted", with no pull lines.
+    line(at(17), "sweep", 45, 25, units=1, moved=["models/owl-7b.gguf"], moved_bytes=5 * GB,
+         promoted=["dashcam/route-a"]),
+    line(at(18), "pull", 42, 22, units=0, unit="models/owl-7b.gguf", by="tester", reason="rerun", bytes=3 * GB),
+]
+
+
+class StatsTest(unittest.TestCase):
+    """`cold stats` reads history.jsonl (never writes it) and reports space saved over time."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="cold-stats-"))
+        self.cfg = cold.Config(home=self.tmp / "home", state_dir=self.tmp / "state", source=None)
+        self.history = self.cfg.state_dir / "history.jsonl"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write(self, lines, extra=""):
+        self.history.parent.mkdir(parents=True, exist_ok=True)
+        self.history.write_text("".join(json.dumps(l) + "\n" for l in lines) + extra)
+
+    def test_disk_free_then_and_now_and_the_peak(self):
+        s = cold.summarize(FIXTURE)
+        self.assertEqual((s["first"]["disk_free_bytes"], s["last"]["disk_free_bytes"]), (10 * GB, 42 * GB))
+        self.assertEqual(s["peak"]["disk_free_bytes"], 60 * GB)
+        self.assertEqual((s["last"]["offloaded_bytes"], s["last"]["offloaded_units"]), (22 * GB, 0))
+
+    def test_moved_and_brought_back_per_week_including_quiet_weeks(self):
+        weeks = cold.summarize(FIXTURE)["weeks"]
+        self.assertEqual([(str(w), m // GB, b // GB) for w, m, b in weeks],
+                         [("2031-03-03", 50, 20), ("2031-03-10", 0, 0), ("2031-03-17", 5, 13)])
+
+    def test_brought_back_is_the_drop_in_offloaded_bytes_that_moves_do_not_explain(self):
+        self.assertEqual(cold.brought_back(FIXTURE[1], FIXTURE[2]), 20 * GB)
+        self.assertEqual(cold.brought_back(FIXTURE[2], FIXTURE[3]), 10 * GB)  # 30 + 5 moved - 25 now
+        self.assertEqual(cold.brought_back(FIXTURE[0], FIXTURE[1]), 0)
+
+    def test_most_pulled_counts_pulls_and_older_automatic_bring_backs(self):
+        self.assertEqual(cold.summarize(FIXTURE)["pulled"], [("models/owl-7b.gguf", 2), ("dashcam/route-a", 1)])
+
+    def test_lines_are_read_in_time_order_and_a_torn_line_is_skipped_and_counted(self):
+        self.write(list(reversed(FIXTURE)), extra='{"at": 19')
+        lines, skipped = cold.load_history(self.history)
+        self.assertEqual([l["at"] for l in lines], sorted(l["at"] for l in FIXTURE))
+        self.assertEqual(skipped, 1)
+
+    def test_reading_never_changes_the_history_file(self):
+        self.write(FIXTURE)
+        before = self.history.read_bytes()
+        cold.stats(self.cfg)
+        cold.stats(self.cfg, chart=self.tmp / "chart.svg")
+        self.assertEqual(self.history.read_bytes(), before)
+
+    def test_report_names_each_number(self):
+        self.write(FIXTURE)
+        text = cold.stats(self.cfg)
+        for expected in ("10.0 GB", "42.0 GB now (+32.0 GB)", "peak 60.0 GB", "22.0 GB now, in 0 units",
+                         "2031-03-03", "50.0 GB", "13.0 GB", "2x  ~/models/owl-7b.gguf", "1x  ~/dashcam/route-a"):
+            self.assertIn(expected, text)
+
+    def test_three_lines_are_enough_for_text_and_chart(self):
+        self.write(FIXTURE[:3])
+        self.assertIn("40.0 GB now", cold.stats(self.cfg))
+        cold.stats(self.cfg, chart=self.tmp / "chart.svg")
+        self.assertTrue((self.tmp / "chart.svg").read_text().startswith("<svg"))
+
+    def test_no_history_says_what_writes_it(self):
+        for content in (None, ""):
+            if content is not None:
+                self.write([], extra=content)
+            with self.subTest(content=content):
+                self.assertIn("no history yet", cold.stats(self.cfg))
+                with self.assertRaises(cold.ColdError) as caught:
+                    cold.stats(self.cfg, chart=self.tmp / "chart.svg")
+                self.assertIn("two history lines", str(caught.exception))
+
+    def test_chart_shows_both_series_and_no_paths(self):
+        self.write(FIXTURE)
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                cold.stats(self.cfg, chart=self.tmp / "chart.svg", dark=dark)
+                svg = (self.tmp / "chart.svg").read_text()
+                self.assertIn("Disk free", svg)
+                self.assertIn("Offloaded to the NAS", svg)
+                self.assertIn("#1a1a19" if dark else "#fcfcfb", svg)
+                for private in (str(self.tmp), str(Path.home()), "owl-7b", "route-a"):
+                    self.assertNotIn(private, svg)
+
+    def test_unknown_chart_format_is_refused(self):
+        self.write(FIXTURE)
+        with self.assertRaises(cold.ColdError):
+            cold.stats(self.cfg, chart=self.tmp / "chart.jpg")
+
+    @unittest.skipUnless(shutil.which("sips") or shutil.which("rsvg-convert"), "needs sips (macOS) or rsvg-convert")
+    def test_png_chart(self):
+        self.write(FIXTURE)
+        cold.stats(self.cfg, chart=self.tmp / "chart.png")
+        self.assertEqual((self.tmp / "chart.png").read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_cli_prints_stats_and_writes_the_chart(self):
+        self.write(FIXTURE)
+        out = io.StringIO()
+        with mock.patch.object(cold, "load_config", lambda path: self.cfg), contextlib.redirect_stdout(out):
+            self.assertEqual(cold.main(["stats", "--png", str(self.tmp / "chart.svg"), "--dark"]), 0)
+        self.assertIn("42.0 GB now", out.getvalue())
+        self.assertIn("#1a1a19", (self.tmp / "chart.svg").read_text())
 
 if __name__ == "__main__":
     unittest.main()
