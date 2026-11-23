@@ -1,0 +1,28 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The system Python on macOS (3.9) is what most Macs run cold with.
+      - name: Tests on the system Python
+        run: /usr/bin/python3 --version && /usr/bin/python3 test_cold.py -v
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Tests on the newest Python
+        run: python3 --version && python3 test_cold.py -v
+
+  # Python 3.8: the oldest a NAS is likely to have, and the hashing helper runs there too.
+  linux-python-38:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Tests on Python 3.8
+        run: uv run --no-project --python 3.8 python --version && uv run --no-project --python 3.8 test_cold.py -v
