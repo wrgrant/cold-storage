@@ -67,6 +67,79 @@ class ColdTest(unittest.TestCase):
             os.utime(f, (stamp, stamp))
         return path
 
+    def age_seen(self, rel, days):
+        """Pretend the sweep that last saw `rel` in use ran `days` ago."""
+        state = cold.load_state(self.cfg)
+        state["seen"][rel]["last_use"] = time.time() - days * DAY
+        cold.save_state(self.cfg, state)
+
+    def test_reads_after_the_first_one_still_count_as_use(self):
+        # macOS only moves a file's access time forward when it is not already after the last write,
+        # so a second read is invisible unless the sweep sets access time back to the write time.
+        unit = self.make("logs/nightly", {"a": b"x" * 100}, age_days=30)
+        f = unit / "a"
+        os.utime(f, (time.time() - 20 * DAY, os.stat(f).st_mtime))  # first read after the write, long ago
+        self.assertEqual(cold.sweep(self.cfg)["moved"], [])  # can't tell later reads apart: wait a full idle period
+        st = os.stat(f)
+        self.assertLess(st.st_atime_ns, st.st_mtime_ns)  # armed, so the next read shows up
+        self.age_seen("logs/nightly", 20)
+        f.read_bytes()  # used again
+        self.assertEqual(cold.sweep(self.cfg)["moved"], [])
+        self.age_seen("logs/nightly", 20)  # then nothing reads it for a while
+        self.assertEqual(cold.sweep(self.cfg)["moved"], ["logs/nightly"])
+
+    def test_dry_run_neither_arms_files_nor_remembers_use(self):
+        unit = self.make("logs/look", {"a": b"x" * 100}, age_days=30)
+        read_at = time.time() - 20 * DAY
+        os.utime(unit / "a", (read_at, os.stat(unit / "a").st_mtime))
+        cold.sweep(self.cfg, dry_run=True)
+        self.assertAlmostEqual(os.stat(unit / "a").st_atime, read_at, delta=1)
+        self.assertNotIn("logs/look", cold.load_state(self.cfg).get("seen", {}))
+
+    def make_hub(self):
+        """A Hugging Face cache with shared blobs: model a owns one blob, models a and b share another."""
+        hub = self.home / "hf/hub"
+        stamp = time.time() - 30 * DAY
+        blobs = {"own": ("ab", b"w" * 300, ["org--a"]), "shared": ("cd", b"t" * 50, ["org--a", "org--b"])}
+        for key, (prefix, data, models) in blobs.items():
+            digest = (key * 64)[:64]
+            blob = hub / "blobs" / prefix / digest
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            blob.write_bytes(data)
+            os.utime(blob, (stamp, stamp))
+            (hub / "blobs" / prefix / f"{digest}.refs").write_text(
+                "".join(f"models--{m}/blobs/{digest}\n" for m in models))
+            for m in models:
+                (hub / f"models--{m}/blobs").mkdir(parents=True, exist_ok=True)
+                (hub / f"models--{m}/snapshots/rev").mkdir(parents=True, exist_ok=True)
+                (hub / f"models--{m}/blobs/{digest}").symlink_to(f"../../blobs/{prefix}/{digest}")
+                (hub / f"models--{m}/snapshots/rev/{key}.bin").symlink_to(f"../../blobs/{digest}")
+        self.cfg.roots = [cold.Root("hf/hub", kind="huggingface")]
+        return hub
+
+    def test_hugging_face_model_moves_only_its_own_blobs_and_still_loads(self):
+        hub = self.make_hub()
+        report = cold.sweep(self.cfg)
+        self.assertEqual(report["moved"], ["hf/hub/models--org--a"])
+        own = hub / "blobs/ab" / ("own" * 64)[:64]
+        self.assertTrue(own.is_symlink())
+        self.assertFalse((hub / "blobs/cd" / ("shared" * 64)[:64]).is_symlink())  # model b needs it too
+        self.assertEqual((hub / "models--org--a/snapshots/rev/own.bin").read_bytes(), b"w" * 300)
+
+    def test_hugging_face_pull_by_any_path_in_the_model(self):
+        hub = self.make_hub()
+        cold.sweep(self.cfg)
+        self.assertEqual(self.pull(hub / "models--org--a/snapshots/rev/own.bin"), "hf/hub/models--org--a")
+        own = hub / "blobs/ab" / ("own" * 64)[:64]
+        self.assertFalse(own.is_symlink())
+        self.assertEqual(own.read_bytes(), b"w" * 300)
+        self.assertEqual(cold.sweep(self.cfg)["moved"], [])  # a pull is a use
+
+    def test_hugging_face_pin_keeps_the_model(self):
+        hub = self.make_hub()
+        cold.pin(self.cfg, hub / "models--org--a", by="test", reason="loaded nightly")
+        self.assertEqual(cold.sweep(self.cfg)["moved"], [])
+
     def test_idle_folder_moves_to_nas_and_leaves_a_link(self):
         unit = self.make("logs/route-1", {"a.bin": b"x" * 100, "sub/b.bin": b"y" * 50}, age_days=10)
         report = cold.sweep(self.cfg)
@@ -232,7 +305,7 @@ class ColdTest(unittest.TestCase):
         self.make("logs/route-1/sub", {"a": b"x" * 100}, age_days=10)
         for pattern in ("**", "*/*", ".."):
             self.cfg.roots = [cold.Root("logs", pattern)]
-            self.assertEqual([cold.rel_of(self.cfg, u) for u in cold.units(self.cfg)],
+            self.assertEqual([rel for rel, _ in cold.units(self.cfg)],
                              ["logs/route-1"] if pattern == "**" else [], pattern)
 
     def test_sweep_skips_a_unit_reached_through_a_link(self):
@@ -348,6 +421,13 @@ class ConfigTest(unittest.TestCase):
         for key, literal in [("idle_days", "NaN"), ("max_sweep_gb", "Infinity"), ("min_unit_mb", "-Infinity")]:
             with self.subTest(key=key):
                 self.assertIn(key, self.refused(f'{good}, "{key}": {literal}}}'.replace(f'"{key}": {self.GOOD[key]}, ', "")))
+
+    def test_hugging_face_root_kind(self):
+        hub = [{"path": ".cache/huggingface/hub", "kind": "huggingface"}]
+        cfg = cold.load_config(self.write(dict(self.GOOD, roots=hub)))
+        self.assertEqual(cfg.roots[0].kind, "huggingface")
+        self.assertIn("pattern", self.refused(dict(self.GOOD, roots=[dict(hub[0], pattern="*")])))
+        self.assertIn("kind", self.refused(dict(self.GOOD, roots=[dict(hub[0], kind="hf")])))
 
     def test_patterns_that_reach_outside_one_level_are_refused(self):
         for pattern in ("", "**", "a/*", "../*", ".", ".."):
