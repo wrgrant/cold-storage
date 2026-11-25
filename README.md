@@ -36,6 +36,14 @@ sequenceDiagram
 
 Hashing restores each file's access time, so verifying a copy doesn't count as using it. A pull counts as a use, so a pulled unit stays local for at least `idle_days`.
 
+### How `cold` knows a file was read
+
+macOS moves a file's access time forward only when it is earlier than the file's last write. Once a file has been read after it was written, later reads leave no trace, so a model loaded every night can look untouched for weeks. Each sweep therefore **arms** every file in a root: it sets the access time one second before the last write, so the next read moves it forward and the next sweep sees it. `state.json` keeps each unit's last use between sweeps. A unit `cold` hasn't seen before whose files were read after their last write gets a full `idle_days` before it can move, because the read on record may not be the latest one.
+
+### Hugging Face caches
+
+A root with `"kind": "huggingface"` is a hub cache whose models share content through links into `blobs/`. Each `models--*` folder is one unit, made of the blobs only that model uses (each blob's `.refs` file lists its models). Those blobs move; the model's own links stay, so loading it follows them through to the share. A blob another model also uses stays local. Pull or pin by the model folder or by any path inside it.
+
 ## Requirements
 
 - macOS, with Python 3.8 or newer (the system `/usr/bin/python3` is fine).
@@ -77,7 +85,7 @@ Settings live in `~/.config/cold/config.json` (pass `--config <file>` to use ano
 | `ssh_host` | yes | What you'd type after `ssh`: a host name or an alias from `~/.ssh/config`. |
 | `nas_path` | yes | The folder on the NAS that holds moved units, as the NAS sees it over SSH. |
 | `mount_path` | yes | The same folder as the Mac sees it through the mounted share. Links point here. |
-| `roots` | yes | Folders under your home folder whose children are units. `pattern` (default `*`) picks which children, one level down (no `/` or `**`). Roots must be real folders, not links, and one root can't be inside another. |
+| `roots` | yes | Folders under your home folder whose children are units. `pattern` (default `*`) picks which children, one level down (no `/` or `**`). `"kind": "huggingface"` (no `pattern`) makes each model in a hub cache with shared blobs a unit; see Hugging Face caches above. Roots must be real folders, not links, and one root can't be inside another. |
 | `idle_days` | no, 7 | A unit moves only when no file in it has been read or written for this many days. |
 | `min_unit_mb` | no, 200 | Smaller units stay put. |
 | `max_sweep_gb` | no, 200 | The most one sweep moves. |
@@ -128,9 +136,11 @@ To sweep on a schedule, run `cold tick` every 30 minutes from launchd or cron. I
 
 - **A moved unit has one copy, on the NAS.** RAID is not a backup. Use roots whose data you can download again, or back the NAS share up somewhere else.
 - **Any read resets the idle clock.** Anything that reads the files in a root, such as `rg` or `find -exec` across it, keeps them local for another `idle_days`. Keep broad searches out of your roots.
+- **Sweeps change access times.** Arming sets each file's access time just before its last write; anything else that relies on access times in your roots will see that.
 - **macOS can't mount an SMB share from the keychain unattended.** Mount it once in Finder (Go → Connect to Server) and add it to Login Items (System Settings → General → Login Items) so it remounts at every login. Until it's mounted, moved units can't be read through their links, though `cold pull` still works over SSH.
 - **Reading a moved unit never brings it back.** Only `cold pull` does, so a batch job can read moved data in place over the network.
-- **Don't use a root whose children link to each other.** A cache that shares files between entries through links (the Hugging Face hub cache, for one) breaks when one entry moves.
+- **Don't use a plain root whose children link to each other.** A cache that shares files between entries through links breaks when one entry moves. The Hugging Face hub cache has its own kind for this.
+- **A moved Hugging Face model needs the share mounted to load.** With the share unmounted its links dangle, and the Hugging Face library may download the model again. Pull it first, or keep the share in Login Items.
 
 ## License
 

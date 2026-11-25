@@ -27,16 +27,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 HOME = Path.home()
 CONFIG_PATH = HOME / ".config/cold/config.json"
 
 
+KINDS = ("folders", "huggingface")
+
+
 @dataclass
 class Root:
-    path: str  # relative to home; each child matching `pattern` is one unit
-    pattern: str = "*"
+    path: str  # relative to home
+    pattern: str = "*"  # kind "folders": each child matching `pattern` is one unit
+    kind: str = "folders"  # "huggingface": each models--* is one unit, made of the shared blobs only it uses
 
 
 @dataclass
@@ -110,9 +114,15 @@ def load_config(path: Path) -> Config:
         raise bad('roots must be a non-empty list like [{"path": "Archive"}, {"path": "models", "pattern": "*.gguf"}]')
     roots: List[Root] = []
     for r in raw["roots"]:
-        if not isinstance(r, dict) or set(r) - {"path", "pattern"} or not isinstance(r.get("path"), str) \
+        if not isinstance(r, dict) or set(r) - {"path", "pattern", "kind"} or not isinstance(r.get("path"), str) \
                 or not isinstance(r.get("pattern", "*"), str):
-            raise bad(f'each of roots must be {{"path": "<folder under home>"}} with an optional "pattern"; got {r!r}')
+            raise bad(f'each of roots must be {{"path": "<folder under home>"}} with an optional "pattern" or '
+                      f'"kind"; got {r!r}')
+        kind = r.get("kind", "folders")
+        if kind not in KINDS:
+            raise bad(f"roots kind {kind!r} for {r['path']!r} must be one of {', '.join(KINDS)}")
+        if kind == "huggingface" and "pattern" in r:
+            raise bad(f"roots {r['path']!r} has kind huggingface, which picks its own units; drop its pattern")
         parts = [x for x in r["path"].split("/") if x]
         if r["path"].startswith(("/", "~")) or not parts or {".", ".."} & set(parts):
             raise bad(f"roots path {r['path']!r} must name a folder under your home folder, like \"Archive\", "
@@ -124,7 +134,7 @@ def load_config(path: Path) -> Config:
         for other in roots:
             if folder == other.path or folder.startswith(other.path + "/") or other.path.startswith(folder + "/"):
                 raise bad(f"roots {other.path!r} and {folder!r} overlap; one root can't be inside another")
-        roots.append(Root(folder, pattern))
+        roots.append(Root(folder, pattern, kind))
 
     d = Config()
     return Config(
@@ -242,27 +252,68 @@ def rel_of(cfg: Config, path: Path) -> str:
     return str(path.relative_to(cfg.home))
 
 
-def units(cfg: Config) -> List[Path]:
+def hf_units(cfg: Config, base: Path) -> List[Tuple[str, List[Path]]]:
+    """A Hugging Face cache with shared blobs: each models--* is a unit made of the blobs only it uses.
+
+    Each blob's .refs file lists the models that point at it. A blob another model also uses stays local,
+    and a blob that already moved is a link, so it isn't listed again."""
+    owned: Dict[str, List[Path]] = {}
+    for refs in base.glob("blobs/*/*.refs"):
+        blob = refs.with_name(refs.name[:-len(".refs")])
+        if blob.is_symlink() or not blob.is_file():
+            continue
+        models = {line.split("/", 1)[0] for line in refs.read_text().split() if line}
+        if len(models) == 1:
+            owned.setdefault(models.pop(), []).append(blob)
+    return [(rel_of(cfg, base / m), sorted(b)) for m, b in sorted(owned.items())
+            if m.startswith("models--") and (base / m).is_dir()]
+
+
+def units(cfg: Config) -> List[Tuple[str, List[Path]]]:
+    """Every unit as (name, the paths that move): a folder or file, or a Hugging Face model's own blobs."""
     found = []
     for root in cfg.roots:
         base = cfg.home / root.path
-        if base.is_dir():
-            found += sorted(p for p in base.glob(root.pattern)  # one level down only, so units never nest
-                            if p.parent == base and p.name not in (".", "..") and not p.name.startswith(".cold-"))
+        if not base.is_dir():
+            continue
+        if root.kind == "huggingface":
+            found += hf_units(cfg, base)
+            continue
+        found += [(rel_of(cfg, p), [p]) for p in sorted(base.glob(root.pattern))  # one level down only
+                  if p.parent == base and p.name not in (".", "..") and not p.name.startswith(".cold-")]
     return found
 
 
-def usage(path: Path):
-    """(bytes, last use) of a unit: last use is the newest read or write of any file in it."""
-    total, last, seen = 0, None, False
-    files = [path] if path.is_file() else (Path(d) / f for d, _, fs in os.walk(path) for f in fs)
-    for f in files:
-        st = os.lstat(f)
-        if not f.is_symlink():
-            seen = True
-            total += st.st_size
-            last = max(last or 0, st.st_atime, st.st_mtime)
-    return (total, last) if seen else (0, None)
+def files_of(members: List[Path]):
+    """(path, stat) of every real file in a unit's members; members that already moved are links and skipped."""
+    for m in members:
+        if m.is_symlink():
+            continue
+        for f in [m] if m.is_file() else (Path(d) / x for d, _, fs in os.walk(m) for x in fs):
+            st = os.lstat(f)
+            if not f.is_symlink():
+                yield f, st
+
+
+def last_use(prev: Optional[float], stats, now: float) -> float:
+    """When a unit was last read or written.
+
+    macOS moves a file's access time forward only when it isn't already after the last write. Once a
+    file has been read after a write, later reads leave no trace until the access time is set back
+    (see arm). So when a file was read after its last write and no earlier sweep armed it, that read
+    may not be the latest one, and the unit counts as used now: it waits a full idle period."""
+    observed = max(max(st.st_atime, st.st_mtime) for st in stats)
+    if prev is None and any(st.st_atime_ns > st.st_mtime_ns for st in stats):
+        return now
+    return max(prev or 0, observed)
+
+
+def arm(files) -> None:
+    """Set access time one second before the last write, so the next read moves it forward and the next
+    sweep sees it. Equal to the write time is not enough: macOS then leaves it alone too."""
+    for f, st in files:
+        if st.st_atime_ns >= st.st_mtime_ns:
+            os.utime(f, ns=(max(0, st.st_mtime_ns - 10**9), st.st_mtime_ns), follow_symlinks=False)
 
 
 def unsafe(cfg: Config, unit: Path) -> Optional[str]:
@@ -285,7 +336,7 @@ def unsafe(cfg: Config, unit: Path) -> Optional[str]:
     return None
 
 
-def offload(cfg: Config, unit: Path, state: dict) -> None:
+def offload(cfg: Config, unit: Path, state: dict, group: Optional[str] = None) -> None:
     rel = rel_of(cfg, unit)
     rparent = f"{cfg.remote_base}/{Path(rel).parent}"
     partial = f"{rparent}/.cold-partial"
@@ -303,7 +354,7 @@ def offload(cfg: Config, unit: Path, state: dict) -> None:
     os.symlink(f"{cfg.mount_base}/{rel}", unit)
     shutil.rmtree(doomed) if doomed.is_dir() else doomed.unlink()
     state["units"][rel] = {"state": "offloaded", "bytes": sum(v[0] for v in local.values()),
-                           "files": len(local), "at": time.time()}
+                           "files": len(local), "at": time.time(), **({"group": group} if group else {})}
 
 
 def pull_unit(cfg: Config, rel: str, state: dict) -> None:
@@ -327,7 +378,9 @@ def pull_unit(cfg: Config, rel: str, state: dict) -> None:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     remote(cfg, f"rm -rf {q(cfg.remote_base + '/' + rel)}")
+    group = state["units"].get(rel, {}).get("group")
     state["units"][rel] = {"state": "local", "pulled_at": time.time()}
+    state.setdefault("seen", {})[group or rel] = {"last_use": time.time()}
 
 
 def record(cfg: Config, state: dict, event: str, **fields) -> None:
@@ -340,13 +393,24 @@ def record(cfg: Config, state: dict, event: str, **fields) -> None:
         fh.write(json.dumps(line) + "\n")
 
 
-def unit_for(cfg: Config, path: Path) -> str:
+def unit_for(cfg: Config, path: Path, state: dict) -> str:
     path = Path(os.path.abspath(path))  # keep the link itself; don't resolve into the share
     for root in cfg.roots:
         base = cfg.home / root.path
         if base in path.parents:
-            return rel_of(cfg, base / path.relative_to(base).parts[0])
+            rel = rel_of(cfg, base / path.relative_to(base).parts[0])
+            if root.kind == "huggingface" and not path.relative_to(base).parts[0].startswith("models--"):
+                rel = state["units"].get(rel_of(cfg, path), {}).get("group")  # a blob: name its model
+                if not rel:
+                    raise ColdError(f"{path} is not a model's blob that cold moved; name the models--* folder")
+            return rel
     raise ColdError(f"{path} is not under a cold-storage root")
+
+
+def members_of(state: dict, rel: str) -> List[str]:
+    """The moved paths that make up a unit: the unit itself, or a Hugging Face model's blobs."""
+    return sorted(r for r, u in state["units"].items()
+                  if u["state"] == "offloaded" and (r == rel or u.get("group") == rel))
 
 
 # ---- commands --------------------------------------------------------------
@@ -355,20 +419,33 @@ def sweep(cfg: Config, dry_run: bool = False) -> dict:
     report = {"at": time.time(), "moved": [], "errors": [], "bytes": 0, "reported": False}
     with locked(cfg) as _:
         state = load_state(cfg)
-        cutoff = time.time() - cfg.idle_days * 86400
-        candidates = []
-        for unit in units(cfg):
-            rel = rel_of(cfg, unit)
-            if unit.is_symlink() or rel in state["pins"]:
+        seen = state.setdefault("seen", {})
+        now = time.time()
+        cutoff = now - cfg.idle_days * 86400
+        candidates, listed = [], set()
+        for rel, members in units(cfg):
+            listed.add(rel)
+            if rel in state["pins"]:
                 continue
-            size, last = usage(unit)
-            if last is not None and last < cutoff and size >= cfg.min_unit_bytes:
-                candidates.append((last, size, unit))
-        for last, size, unit in sorted(candidates, key=lambda c: c[0]):
-            rel = rel_of(cfg, unit)
+            files = list(files_of(members))
+            if not files:
+                continue
+            last = last_use(seen.get(rel, {}).get("last_use"), [st for _, st in files], now)
+            if not dry_run:
+                seen[rel] = {"last_use": last}
+                arm(files)
+            size = sum(st.st_size for _, st in files)
+            if last < cutoff and size >= cfg.min_unit_bytes:
+                candidates.append((last, size, rel, [m for m in members if not m.is_symlink()]))
+        if not dry_run:
+            # Forget units that are gone. A moved unit isn't listed, and a pull records its use again.
+            state["seen"] = {r: v for r, v in seen.items() if r in listed}
+            save_state(cfg, state)
+        for last, size, rel, members in sorted(candidates, key=lambda c: c[0]):
             if report["bytes"] + size > cfg.max_sweep_bytes:
                 continue
-            why = unsafe(cfg, unit)  # checked here, not when listing, because an earlier move can make it unsafe
+            # checked here, not when listing, because an earlier move can make it unsafe
+            why = next(filter(None, (unsafe(cfg, m) for m in members)), None)
             if why:
                 log(f"SKIPPED {rel}: {why}; check that no root is inside another")
                 report["errors"].append(f"{rel}: skipped, {why}")
@@ -378,15 +455,19 @@ def sweep(cfg: Config, dry_run: bool = False) -> dict:
                 log(f"would move {rel} ({size / 2**30:.1f} GB, last used {time.strftime('%Y-%m-%d', time.localtime(last))})")
                 report["moved"].append(rel)
                 continue
-            try:
-                log(f"moving {rel} ({size / 2**30:.1f} GB)")
-                offload(cfg, unit, state)
+            log(f"moving {rel} ({size / 2**30:.1f} GB)")
+            failed = False
+            for m in members:
+                try:
+                    offload(cfg, m, state, group=rel if rel_of(cfg, m) != rel else None)
+                except (ColdError, OSError, subprocess.CalledProcessError) as e:
+                    log(f"FAILED {rel_of(cfg, m)}: {e}")
+                    report["errors"].append(f"{rel_of(cfg, m)}: {e}")
+                    failed = True
+                save_state(cfg, state)
+            if not failed:
                 report["moved"].append(rel)
                 report["bytes"] += size
-            except (ColdError, OSError, subprocess.CalledProcessError) as e:
-                log(f"FAILED {rel}: {e}")
-                report["errors"].append(f"{rel}: {e}")
-            save_state(cfg, state)
         if not dry_run:
             state["last_sweep"] = report
             save_state(cfg, state)
@@ -405,26 +486,27 @@ def require_why(by: str, reason: str) -> None:
 
 def pull(cfg: Config, path: Path, by: str, reason: str) -> str:
     require_why(by, reason)
-    rel = unit_for(cfg, path)
     with locked(cfg):
         state = load_state(cfg)
-        u = state["units"].get(rel, {})
-        if u.get("state") != "offloaded":
+        rel = unit_for(cfg, path, state)
+        members = members_of(state, rel)
+        if not members:
             return rel  # already on this Mac: job scripts call pull unconditionally before they start
         log(f"bringing back {rel} for {by}: {reason}")
-        start = time.time()
-        pull_unit(cfg, rel, state)
-        save_state(cfg, state)
-        record(cfg, state, "pull", unit=rel, by=by, reason=reason, bytes=u.get("bytes"),
+        start, moved = time.time(), sum(state["units"][m]["bytes"] for m in members)
+        for m in members:
+            pull_unit(cfg, m, state)
+            save_state(cfg, state)
+        record(cfg, state, "pull", unit=rel, by=by, reason=reason, bytes=moved,
                seconds=round(time.time() - start, 1))
     return rel
 
 
 def pin(cfg: Config, path: Path, by: str, reason: str, on: bool = True) -> str:
     require_why(by, reason)
-    rel = unit_for(cfg, path)
     with locked(cfg):
         state = load_state(cfg)
+        rel = unit_for(cfg, path, state)
         pins = set(state["pins"])
         pins.add(rel) if on else pins.discard(rel)
         state["pins"] = sorted(pins)
@@ -477,8 +559,13 @@ def status(cfg: Config) -> None:
     off = {r: u for r, u in state["units"].items() if u["state"] == "offloaded"}
     print(f"Share mounted: {'yes' if Path(cfg.mount_base).is_dir() else 'NO'} ({cfg.mount_base})")
     print(f"Offloaded: {len(off)} units, {sum(u['bytes'] for u in off.values()) / 2**30:.1f} GB")
-    for rel, u in sorted(off.items()):
-        print(f"  {u['bytes'] / 2**30:7.1f} GB  {time.strftime('%Y-%m-%d', time.localtime(u['at']))}  ~/{rel}")
+    shown: Dict[str, list] = {}
+    for rel, u in off.items():
+        row = shown.setdefault(u.get("group") or rel, [0, u["at"]])
+        row[0] += u["bytes"]
+        row[1] = min(row[1], u["at"])
+    for rel, (size, at) in sorted(shown.items()):
+        print(f"  {size / 2**30:7.1f} GB  {time.strftime('%Y-%m-%d', time.localtime(at))}  ~/{rel}")
     if state["pins"]:
         print("Pinned (never moved): " + ", ".join(state["pins"]))
     last = state.get("last_sweep")
